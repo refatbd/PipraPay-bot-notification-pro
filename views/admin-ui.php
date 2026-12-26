@@ -422,26 +422,34 @@ $(document).ready(function() {
         }
     });
 
-    // Helper to build update card
+    function escapeHTML(str) {
+        if (str === null || str === undefined || str === '') return '';
+        return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+    }
+
+    // Helper to build update card (XSS-safe)
     function createUpdateCard(sourceName, update) {
         if (!update || !update.new_version) return '';
         
+        let safeSource = escapeHTML(sourceName);
+        let safeVersion = escapeHTML(update.new_version);
+        let safeUrl = escapeHTML(update.download_url || '');
         let changelog = update.changelog || "<p>No changelog provided.</p>";
         
         return `
             <div class="update-card mt-3">
                 <div class="update-card-header">
-                    Update Available from: ${sourceName}
+                    Update Available from: ${safeSource}
                 </div>
                 <div class="update-card-body">
-                    <p>A new version (<strong>${update.new_version}</strong>) is available.</p>
+                    <p>A new version (<strong>${safeVersion}</strong>) is available.</p>
                     <strong>Changelog:</strong>
                     <div class="changelog mb-3">${changelog}</div>
-                    <button class="btn btn-success install-update-btn" 
-                            data-url="${update.download_url}" 
-                            data-source="${sourceName}">
+                    ${safeUrl ? `<button class="btn btn-success install-update-btn" 
+                            data-url="${safeUrl}" 
+                            data-source="${safeSource}">
                         <i class="fas fa-download"></i> Install Now
-                    </button>
+                    </button>` : '<span class="text-danger small">Update URL rejected by security allowlist.</span>'}
                     <div class="install-status text-muted small mt-2"></div>
                 </div>
             </div>`;
@@ -465,7 +473,7 @@ $(document).ready(function() {
                 let html = '';
                 if (response.status) {
                     if (!response.github.update_available && !response.refat.update_available) {
-                        html = `<div class="alert alert-success mt-3">${response.message}</div>`;
+                        html = `<div class="alert alert-success mt-3">${escapeHTML(response.message)}</div>`;
                     } else {
                         if (response.github.update_available) {
                             html += createUpdateCard('GitHub', response.github.data);
@@ -475,7 +483,7 @@ $(document).ready(function() {
                         }
                     }
                 } else {
-                     html = `<div class="alert alert-danger mt-3">Error: ${response.message}</div>`;
+                     html = `<div class="alert alert-danger mt-3">Error: ${escapeHTML(response.message)}</div>`;
                 }
                 responseContainer.html(html);
             },

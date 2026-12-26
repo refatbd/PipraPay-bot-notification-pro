@@ -3,7 +3,7 @@
 **Contributors:** Refat Rahman  
 **Donate link:** [https://refat.ovh/donate](https://refat.ovh/donate)  
 **Tags:** notification, bot notification, admin notification, telegram, multi-site, hub, node  
-**Stable tag:** 2.2.1  
+**Stable tag:** 2.2.2  
 **License:** GPL-2.0+  
 
 ## Description
@@ -72,6 +72,13 @@ You can use the following commands in your Telegram chat. If multiple sites are 
 * `/help` - Show all available commands.
 
 ## Changelog
+
+### 2.2.2 - 2026-12-26
+* **Security:** Enforced strict admin session authentication (`$global_user_login === true`), `POST`-only method checks, and same-origin CSRF validation on all admin AJAX actions (closes unauthenticated `install_update`, bot token, and node registration vectors).
+* **Security:** Hardened the plugin updater and backup restore with an HTTPS trusted-host allowlist, strict TLS verification, redirect target re-validation, `25 MB` download limit, ZipSlip/symlink/archive-bomb protection, atomic staging, and deny-all `.htaccess` in backup directories.
+* **Security:** Added SSRF protection (`tgnp_is_safe_remote_endpoint_url`) for Hub/Node endpoints, enabled strict TLS and disabled redirects for remote API calls, added `±300s` HMAC replay protection, and enforced constant-time signature and chat ID checks (`hash_equals`).
+* **Security:** Added Telegram webhook `secret_token` (`X-Telegram-Bot-Api-Secret-Token`) verification, command allowlisting, transaction ID regex validation, prepared statements for date-range queries, and XSS escaping in the admin update UI.
+* **Fix:** Replaced broken unauthenticated loopback cURL in `tgnp_save_settings()` with direct `pp_set_plugin_setting()`. *(Note: Re-save your Bot Token once in Admin UI to activate the Telegram webhook secret token.)*
 
 ### 2.2.1
 * **NEW:** Implemented Hub & Node architecture for multi-site support.

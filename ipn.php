@@ -52,22 +52,33 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
     $signature = $_POST['signature'] ?? '';
     $payload = json_decode($payload_json, true);
 
-    if (!$payload || !tgnp_verify_signature($payload, $signature, $my_secret)) {
+    if (!$payload || !is_array($payload) || !tgnp_verify_signature($payload, $signature, $my_secret)) {
+        http_response_code(403);
         echo json_encode(['status' => false, 'message' => 'Invalid Signature']);
         exit();
     }
 
-    $action = $payload['action'] ?? '';
+    $action = (string)($payload['action'] ?? '');
 
     // --- Action: Register Node (Hub Side) ---
     if ($action === 'register_node') {
+        $site_url = rtrim(trim((string)($payload['site_url'] ?? '')), '/');
+        $site_identifier = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($payload['site_identifier'] ?? ''));
+        $site_name = trim((string)($payload['site_name'] ?? ''));
+
+        if ($site_url === '' || !tgnp_is_safe_remote_endpoint_url($site_url) || $site_identifier === '' || strlen($site_identifier) > 32) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Invalid node URL or identifier.']);
+            exit();
+        }
+
         $nodes = json_decode($settings['connected_nodes_json'] ?? '[]', true);
         if (!is_array($nodes)) $nodes = [];
 
         $new_node = [
-            'site_name' => $payload['site_name'],
-            'site_url' => $payload['site_url'],
-            'site_identifier' => $payload['site_identifier'],
+            'site_name' => $site_name,
+            'site_url' => $site_url,
+            'site_identifier' => $site_identifier,
             'connected_at' => date('Y-m-d H:i:s')
         ];
 
@@ -94,7 +105,16 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
 
     // --- Action: Remote Command (Node Side) ---
     if ($action === 'remote_command') {
-        $command = $payload['command'] ?? '';
+        $allowed_commands = [
+            '/last_transaction', '/sales_today', '/sales_yesterday', '/sales_this_month',
+            '/pending_transactions', '/failed_transactions', '/completed_transactions'
+        ];
+        $command = (string)($payload['command'] ?? '');
+        if (!in_array($command, $allowed_commands, true)) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Invalid command.']);
+            exit();
+        }
         
         // Execute the logic locally and return the text string
         $response_text = tgnp_execute_local_command($command); 
@@ -104,7 +124,12 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
 
     // --- Action: Confirm Transaction (Node Side) ---
     if ($action === 'confirm_transaction') {
-        $transaction_id = $payload['transaction_id'];
+        $transaction_id = (string)($payload['transaction_id'] ?? '');
+        if ($transaction_id === '' || !preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $transaction_id)) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Invalid transaction ID.']);
+            exit();
+        }
 
         if (pp_set_transaction_status($transaction_id, 'completed')) {
             if (function_exists('pp_trigger_hook')) {
@@ -134,16 +159,27 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
         exit();
     }
 
+    // Verify Telegram secret token header when configured (prevents forged webhook calls).
+    $expected_webhook_secret = (string)($settings['webhook_secret'] ?? '');
+    if ($expected_webhook_secret !== '') {
+        $provided_secret = (string)($_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '');
+        if ($provided_secret === '' || !hash_equals($expected_webhook_secret, $provided_secret)) {
+            http_response_code(403);
+            exit();
+        }
+    }
+
     $update = json_decode(file_get_contents('php://input'), true);
-    if (!$update) exit();
+    if (!is_array($update)) exit();
 
     // --- HELPER: Auth Check ---
     function is_chat_id_authorized($chat_id, $settings) {
-        if (empty($settings['chat_ids_json'])) return false;
+        if (empty($settings['chat_ids_json']) || $chat_id === null || $chat_id === '') return false;
         $chat_ids = json_decode($settings['chat_ids_json'], true);
         if (empty($chat_ids) || !is_array($chat_ids)) return false;
+        $target_id = (string)$chat_id;
         foreach ($chat_ids as $chat) {
-            if (($chat['enabled'] ?? 'false') === 'true' && $chat['id'] == $chat_id) {
+            if (($chat['enabled'] ?? 'false') === 'true' && isset($chat['id']) && hash_equals((string)$chat['id'], $target_id)) {
                 return true;
             }
         }
@@ -202,8 +238,13 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
         // 2. Final Confirmation: cf|{site_id}|{trx_id}
         elseif (strpos($data, 'cf|') === 0) {
             $parts = explode('|', $data);
-            $site_id = $parts[1];
-            $trx_id = $parts[2];
+            $site_id = (string)($parts[1] ?? '');
+            $trx_id = (string)($parts[2] ?? '');
+
+            if (!preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $site_id) || !preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $trx_id)) {
+                tgnp_call_telegram_api($bot_token, 'answerCallbackQuery', ['callback_query_id' => $callback_id, 'text' => 'Invalid request data.', 'show_alert' => true]);
+                exit();
+            }
 
             $success = false;
             $fail_msg = "Failed";
@@ -255,8 +296,16 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
         // 4. Command Menu Selection: cmd|{site_id}|{command}
         elseif (strpos($data, 'cmd|') === 0) {
             $parts = explode('|', $data);
-            $site_id = $parts[1];
-            $command = $parts[2]; // e.g., /sales_today
+            $site_id = (string)($parts[1] ?? '');
+            $command = (string)($parts[2] ?? ''); // e.g., /sales_today
+            $allowed_commands = [
+                '/last_transaction', '/sales_today', '/sales_yesterday', '/sales_this_month',
+                '/pending_transactions', '/failed_transactions', '/completed_transactions'
+            ];
+            if (!preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $site_id) || !in_array($command, $allowed_commands, true)) {
+                tgnp_call_telegram_api($bot_token, 'answerCallbackQuery', ['callback_query_id' => $callback_id, 'text' => 'Invalid command.', 'show_alert' => true]);
+                exit();
+            }
 
             $reply_text = "Processing...";
             
@@ -389,20 +438,29 @@ function tgnp_execute_local_command($command) {
 
             case '/sales_today':
                 $start = date('Y-m-d 00:00:00'); $end = date('Y-m-d 23:59:59');
-                $sql = "SELECT COALESCE(SUM(transaction_amount), 0) as total FROM {$db_prefix}transaction WHERE created_at >= '{$start}' AND created_at <= '{$end}' AND transaction_status = 'completed'";
-                $reply = "📈 *Today:* `" . number_format($conn->query($sql)->fetch_assoc()['total'], 2) . "`";
+                $stmt = $conn->prepare("SELECT COALESCE(SUM(transaction_amount), 0) as total FROM `{$db_prefix}transaction` WHERE created_at >= ? AND created_at <= ? AND transaction_status = 'completed'");
+                $stmt->bind_param('ss', $start, $end);
+                $stmt->execute();
+                $total = $stmt->get_result()->fetch_assoc()['total'] ?? 0;
+                $reply = "📈 *Today:* `" . number_format((float)$total, 2) . "`";
                 break;
 
             case '/sales_yesterday':
                 $start = date('Y-m-d 00:00:00', strtotime('-1 day')); $end = date('Y-m-d 23:59:59', strtotime('-1 day'));
-                $sql = "SELECT COALESCE(SUM(transaction_amount), 0) as total FROM {$db_prefix}transaction WHERE created_at >= '{$start}' AND created_at <= '{$end}' AND transaction_status = 'completed'";
-                $reply = "📈 *Yesterday:* `" . number_format($conn->query($sql)->fetch_assoc()['total'], 2) . "`";
+                $stmt = $conn->prepare("SELECT COALESCE(SUM(transaction_amount), 0) as total FROM `{$db_prefix}transaction` WHERE created_at >= ? AND created_at <= ? AND transaction_status = 'completed'");
+                $stmt->bind_param('ss', $start, $end);
+                $stmt->execute();
+                $total = $stmt->get_result()->fetch_assoc()['total'] ?? 0;
+                $reply = "📈 *Yesterday:* `" . number_format((float)$total, 2) . "`";
                 break;
 
             case '/sales_this_month':
                 $start = date('Y-m-01 00:00:00'); $end = date('Y-m-t 23:59:59');
-                $sql = "SELECT COALESCE(SUM(transaction_amount), 0) as total FROM {$db_prefix}transaction WHERE created_at >= '{$start}' AND created_at <= '{$end}' AND transaction_status = 'completed'";
-                $reply = "📅 *Month:* `" . number_format($conn->query($sql)->fetch_assoc()['total'], 2) . "`";
+                $stmt = $conn->prepare("SELECT COALESCE(SUM(transaction_amount), 0) as total FROM `{$db_prefix}transaction` WHERE created_at >= ? AND created_at <= ? AND transaction_status = 'completed'");
+                $stmt->bind_param('ss', $start, $end);
+                $stmt->execute();
+                $total = $stmt->get_result()->fetch_assoc()['total'] ?? 0;
+                $reply = "📅 *Month:* `" . number_format((float)$total, 2) . "`";
                 break;
             
             case '/pending_transactions':

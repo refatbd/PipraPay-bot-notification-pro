@@ -8,26 +8,142 @@ add_action('pp_transaction_ipn', 'telegram_bot_notification_pro_transaction_admi
 add_action('pp_invoice_ipn', 'telegram_bot_notification_pro_invoice_admin_ipn');
 
 // --- Constants for Update Process ---
-define('TGNP_CURRENT_VERSION', '2.2.1');
+define('TGNP_CURRENT_VERSION', '2.2.2');
 define('TGNP_GITHUB_REPO', 'refatbd/PipraPay-bot-notification-pro');
 define('TGNP_REFAT_SERVER_URL', 'https://wordpress.refat.ovh/api/update.php');
 define('TGNP_PLUGIN_SLUG', 'telegram-bot-notification-pro');
 
 // --- Security & Networking Helpers ---
 
+function tgnp_require_admin_request() {
+    global $global_user_login;
+
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        http_response_code(405);
+        echo json_encode(['status' => false, 'message' => 'Method not allowed.']);
+        exit();
+    }
+
+    if (!isset($global_user_login) || $global_user_login !== true) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Unauthorized access.']);
+        exit();
+    }
+
+    $expected_host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
+    foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $header) {
+        if (!empty($_SERVER[$header])) {
+            $parsed_host = strtolower((string)(parse_url($_SERVER[$header], PHP_URL_HOST) ?? ''));
+            if ($expected_host !== '' && $parsed_host !== '' && !hash_equals($expected_host, $parsed_host)) {
+                http_response_code(403);
+                echo json_encode(['status' => false, 'message' => 'Cross-origin request rejected.']);
+                exit();
+            }
+            break;
+        }
+    }
+}
+
+function tgnp_is_allowed_update_url($url) {
+    $url = trim((string)$url);
+    if ($url === '' || !filter_var($url, FILTER_VALIDATE_URL)) {
+        return false;
+    }
+    $parts = parse_url($url);
+    if (!is_array($parts)) {
+        return false;
+    }
+    if (strtolower($parts['scheme'] ?? '') !== 'https') {
+        return false;
+    }
+    if (isset($parts['user']) || isset($parts['pass'])) {
+        return false;
+    }
+    if (isset($parts['port']) && (int)$parts['port'] !== 443) {
+        return false;
+    }
+    $host = strtolower($parts['host'] ?? '');
+    $allowed_hosts = [
+        'github.com',
+        'api.github.com',
+        'codeload.github.com',
+        'objects.githubusercontent.com',
+        'wordpress.refat.ovh',
+    ];
+    return in_array($host, $allowed_hosts, true);
+}
+
+function tgnp_is_safe_remote_endpoint_url($url) {
+    $url = trim((string)$url);
+    if ($url === '' || !filter_var($url, FILTER_VALIDATE_URL)) {
+        return false;
+    }
+    $parts = parse_url($url);
+    if (!is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https') {
+        return false;
+    }
+    if (isset($parts['user']) || isset($parts['pass'])) {
+        return false;
+    }
+    if (isset($parts['port']) && (int)$parts['port'] !== 443) {
+        return false;
+    }
+    $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
+    if ($host === '' || $host === 'localhost' || substr($host, -6) === '.local') {
+        return false;
+    }
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+    $resolved = @gethostbynamel($host);
+    if (is_array($resolved) && !empty($resolved)) {
+        foreach ($resolved as $ip) {
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+function tgnp_format_safe_changelog($raw_text) {
+    $safe = htmlspecialchars((string)$raw_text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $safe = preg_replace('/^### (.*)$/m', '<h5>$1</h5>', $safe);
+    $safe = preg_replace('/\*\*(.*?)\*\*/', '<strong>$1</strong>', $safe);
+    $safe = preg_replace('/^[-*]\s+(.*)$/m', '<li>$1</li>', $safe);
+    $safe = nl2br($safe);
+    return str_replace(['<li><br />', '</h5><br />'], ['<li>', '</h5>'], $safe);
+}
+
 function tgnp_sign_payload($payload, $secret) {
+    if (!is_array($payload)) {
+        $payload = [];
+    }
     ksort($payload);
-    return hash_hmac('sha256', json_encode($payload), $secret);
+    return hash_hmac('sha256', json_encode($payload), (string)$secret);
 }
 
 function tgnp_verify_signature($payload, $signature, $secret) {
+    if (!is_array($payload) || !is_string($signature) || $signature === '' || !is_string($secret) || $secret === '') {
+        return false;
+    }
+    if (isset($payload['timestamp'])) {
+        $ts = (int)$payload['timestamp'];
+        if ($ts <= 0 || abs(time() - $ts) > 300) {
+            return false;
+        }
+    }
     ksort($payload);
     $calculated = hash_hmac('sha256', json_encode($payload), $secret);
     return hash_equals($calculated, $signature);
 }
 
 function tgnp_send_remote_request($url, $action, $data, $secret) {
-    $payload = array_merge(['action' => $action], $data);
+    if (!tgnp_is_safe_remote_endpoint_url($url)) {
+        return ['status' => false, 'message' => 'Remote URL blocked: only public HTTPS endpoints are allowed.'];
+    }
+
+    $payload = array_merge(['action' => $action, 'timestamp' => time()], $data);
     $signature = tgnp_sign_payload($payload, $secret);
     
     $post_data = [
@@ -37,30 +153,40 @@ function tgnp_send_remote_request($url, $action, $data, $secret) {
     ];
 
     $ch = curl_init($url);
-    curl_setopt_array($ch, [
+    $curl_opts = [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => http_build_query($post_data),
+        CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_TIMEOUT => 15,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_FOLLOWLOCATION => true 
-    ]);
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+    ];
+    if (defined('CURLPROTO_HTTPS')) {
+        $curl_opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        $curl_opts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTPS;
+    }
+    curl_setopt_array($ch, $curl_opts);
     
     $response = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     
     if (curl_errno($ch)) {
+        $err = curl_error($ch);
         curl_close($ch);
-        return ['status' => false, 'message' => 'Connection error: ' . curl_error($ch)];
+        return ['status' => false, 'message' => 'Connection error: ' . $err];
     }
     
     curl_close($ch);
+    if ($http_code >= 300 && $http_code < 400) {
+        return ['status' => false, 'message' => 'Remote Error: Redirects are not allowed for Hub/Node API requests.'];
+    }
     
     // Try to decode JSON
-    $decoded = json_decode($response, true);
+    $decoded = json_decode((string)$response, true);
     if (json_last_error() !== JSON_ERROR_NONE) {
-        if (strpos($response, '<html') !== false || strpos($response, '<script') !== false) {
+        if (strpos((string)$response, '<html') !== false || strpos((string)$response, '<script') !== false) {
              return ['status' => false, 'message' => 'Remote Error: Target site redirected to login page. Check URL.'];
         }
         return ['status' => false, 'message' => 'Invalid JSON response from Hub.'];
@@ -72,17 +198,26 @@ function tgnp_send_remote_request($url, $action, $data, $secret) {
 // --- Telegram API Helpers ---
 
 function tgnp_call_telegram_api($bot_token, $method, $params = []) {
+    if (!preg_match('/^[a-zA-Z0-9:_-]+$/', (string)$bot_token) || !preg_match('/^[a-zA-Z]+$/', (string)$method)) {
+        return ['ok' => false, 'description' => 'Invalid Telegram API parameters.'];
+    }
     $url = "https://api.telegram.org/bot{$bot_token}/{$method}";
     $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($params));
+    curl_setopt_array($ch, [
+        CURLOPT_URL => $url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => http_build_query($params),
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 15,
+    ]);
     $response = curl_exec($ch);
-    
     curl_close($ch);
-    $result = json_decode($response, true);
+    $result = json_decode((string)$response, true);
 
-    return $result;
+    return is_array($result) ? $result : ['ok' => false, 'description' => 'Invalid response from Telegram API.'];
 }
 
 function tgnp_set_bot_commands($bot_token) {
@@ -102,24 +237,10 @@ function tgnp_set_bot_commands($bot_token) {
 }
 
 function tgnp_save_settings(string $plugin_slug, array $data_to_save) {
-    $targetUrl = pp_get_site_url().'/admin/dashboard';
-    $data = array_merge(['action' => 'plugin_update-submit', 'plugin_slug' => $plugin_slug], $data_to_save);
-
-    $ch = curl_init($targetUrl);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => http_build_query($data),
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
-    ]);
-    curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    
-    $success = in_array($http_code, [200, 302]);
-    
-    return $success;
+    if (function_exists('pp_set_plugin_setting')) {
+        return (bool)pp_set_plugin_setting($plugin_slug, $data_to_save);
+    }
+    return false;
 }
 
 function tgnp_get_default_templates() {
@@ -141,16 +262,17 @@ function tgnp_parse_template(string $template, array $data) {
 
 if (isset($_POST['telegram-bot-notification-pro-action'])) {
     header('Content-Type: application/json');
+    tgnp_require_admin_request();
     $plugin_slug = 'telegram-bot-notification-pro';
-    $action = $_POST['telegram-bot-notification-pro-action'];
+    $action = (string)$_POST['telegram-bot-notification-pro-action'];
 
     // 1. Save Bot Token
     if ($action === 'save_bot_token') {
-        $bot_token = escape_string($_POST['bot_token']);
-        $mode = $_POST['mode'] ?? 'standalone';
+        $bot_token = trim((string)($_POST['bot_token'] ?? ''));
+        $mode = in_array($_POST['mode'] ?? 'standalone', ['standalone', 'hub', 'node'], true) ? $_POST['mode'] : 'standalone';
         
-        if (empty($bot_token)) {
-            echo json_encode(['status' => false, 'message' => 'Bot Token cannot be empty.']);
+        if (empty($bot_token) || !preg_match('/^[0-9]+:[a-zA-Z0-9_-]+$/', $bot_token)) {
+            echo json_encode(['status' => false, 'message' => 'Invalid or empty Bot Token.']);
             exit();
         }
 
@@ -161,26 +283,30 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         }
 
         $webhook_status_message = "Webhook not set (Node Mode).";
+        $settings = pp_get_plugin_setting($plugin_slug);
+        if (!is_array($settings)) $settings = [];
+        $webhook_secret = !empty($settings['webhook_secret']) ? (string)$settings['webhook_secret'] : bin2hex(random_bytes(24));
         
         if ($mode !== 'node') {
             $webhook_url = pp_get_site_url() . "/pp-content/plugins/modules/telegram-bot-notification-pro/ipn.php?telegram-bot-notification-pro";
-            $setWebhook = tgnp_call_telegram_api($bot_token, 'setWebhook', ['url' => $webhook_url]);
+            $setWebhook = tgnp_call_telegram_api($bot_token, 'setWebhook', [
+                'url' => $webhook_url,
+                'secret_token' => $webhook_secret,
+            ]);
             
             if ($setWebhook['ok'] ?? false) {
-                $webhook_status_message = "Webhook active: " . $webhook_url;
+                $webhook_status_message = "Webhook active (secret verified): " . $webhook_url;
                 tgnp_set_bot_commands($bot_token);
             } else {
                 $webhook_status_message = "Error setting webhook: " . ($setWebhook['description'] ?? 'Unknown error');
             }
         }
-
-        $settings = pp_get_plugin_setting($plugin_slug);
-        if (!is_array($settings)) $settings = [];
         
         $settings_to_save = array_merge($settings, [
             'bot_token' => $bot_token,
             'bot_username' => $getMe['result']['username'],
             'webhook_status' => $webhook_status_message,
+            'webhook_secret' => $webhook_secret,
             'operation_mode' => $mode
         ]);
 
@@ -233,11 +359,16 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         
         $default_templates = tgnp_get_default_templates();
 
-        $operation_mode = $_POST['operation_mode'] ?? 'standalone';
-        $site_name = $_POST['site_name'] ?? 'My Store';
-        $site_identifier = $_POST['site_identifier'] ?? 'store_1';
-        $hub_url = $_POST['hub_url'] ?? '';
-        $api_secret = $_POST['api_secret'] ?? '';
+        $operation_mode = in_array($_POST['operation_mode'] ?? 'standalone', ['standalone', 'hub', 'node'], true) ? $_POST['operation_mode'] : 'standalone';
+        $site_name = trim((string)($_POST['site_name'] ?? 'My Store'));
+        $site_identifier = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($_POST['site_identifier'] ?? 'store_1'));
+        $hub_url = trim((string)($_POST['hub_url'] ?? ''));
+        $api_secret = trim((string)($_POST['api_secret'] ?? ''));
+
+        if ($hub_url !== '' && !tgnp_is_safe_remote_endpoint_url($hub_url)) {
+            echo json_encode(['status' => false, 'message' => 'Hub URL must be a valid public HTTPS URL.']);
+            exit();
+        }
 
         $new_settings = [
             'notifications_enabled' => isset($_POST['notifications_enabled']) ? 'true' : 'false',
@@ -276,12 +407,16 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
     
     // 4. Register Node
     if ($action === 'register_node') {
-        $hub_url = $_POST['hub_url'];
-        $api_secret = $_POST['api_secret'];
-        $site_identifier = $_POST['site_identifier'];
-        $site_name = $_POST['site_name'];
+        $hub_url = trim((string)($_POST['hub_url'] ?? ''));
+        $api_secret = trim((string)($_POST['api_secret'] ?? ''));
+        $site_identifier = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($_POST['site_identifier'] ?? ''));
+        $site_name = trim((string)($_POST['site_name'] ?? ''));
         
         $hub_url_clean = rtrim($hub_url, '/');
+        if (!tgnp_is_safe_remote_endpoint_url($hub_url_clean) || $api_secret === '' || $site_identifier === '') {
+            echo json_encode(['status' => false, 'message' => 'Invalid Hub URL (must be public HTTPS), API secret, or site identifier.']);
+            exit();
+        }
         $target = $hub_url_clean . "/pp-content/plugins/modules/telegram-bot-notification-pro/ipn.php?telegram-bot-notification-pro=true";
         
         $payload = [
@@ -354,10 +489,11 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
 
     // 7. Install Update
     if ($action === 'install_update') {
-        $download_url = $_POST['download_url'] ?? null;
+        $download_url = trim((string)($_POST['download_url'] ?? ''));
 
-        if (empty($download_url) || !filter_var($download_url, FILTER_VALIDATE_URL)) {
-            echo json_encode(['status' => false, 'message' => 'Invalid download URL.']);
+        if (!tgnp_is_allowed_update_url($download_url)) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Download URL is not permitted. Only trusted HTTPS update hosts are allowed.']);
             exit();
         }
 
@@ -368,7 +504,7 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
             exit();
         }
 
-        // 2. Download and install update
+        // 2. Download, validate, and install update safely
         $install_result = tgnp_install_update_from_zip($download_url);
 
         if ($install_result === true) {
@@ -376,9 +512,12 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
             @unlink($backup_path);
             echo json_encode(['status' => true, 'message' => 'Update installed successfully.']);
         } else {
-            // 4. Failure: Restore from backup
-            tgnp_restore_from_backup($backup_path);
-            echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result . ' Restored from backup.']);
+            // 4. Failure: Restore from backup only if live directory was touched
+            if (is_file($backup_path) && (!file_exists(tgnp_get_plugin_dir() . '/functions.php'))) {
+                tgnp_restore_from_backup($backup_path);
+            }
+            @unlink($backup_path);
+            echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result]);
         }
         exit();
     }
@@ -497,11 +636,167 @@ function tgnp_get_plugin_dir() {
  */
 function tgnp_get_backup_dir() {
     // Go up 3 levels from /pp-content/plugins/modules/telegram-bot-notification-pro/
-    $backup_dir = dirname(__DIR__, 3) . '/backups/tgnp/';
+    $backup_root = dirname(__DIR__, 3) . '/backups/';
+    $backup_dir = $backup_root . 'tgnp/';
     if (!is_dir($backup_dir)) {
-        @mkdir($backup_dir, 0755, true);
+        @mkdir($backup_dir, 0700, true);
+    }
+    foreach ([$backup_root, $backup_dir] as $dir) {
+        $htaccess = $dir . '.htaccess';
+        if (!file_exists($htaccess)) {
+            @file_put_contents($htaccess, "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\nOptions -Indexes\n");
+        }
+        $index = $dir . 'index.html';
+        if (!file_exists($index)) {
+            @file_put_contents($index, '');
+        }
     }
     return $backup_dir;
+}
+
+function tgnp_safe_extract_zip($zip_path, $dest_dir, $max_files = 1000, $max_total_bytes = 52428800) {
+    if (!class_exists('ZipArchive')) {
+        return 'ZipArchive class is not available.';
+    }
+    $zip = new ZipArchive();
+    if ($zip->open($zip_path) !== true) {
+        return 'Failed to open ZIP archive.';
+    }
+    if ($zip->numFiles > $max_files) {
+        $zip->close();
+        return 'ZIP archive contains too many entries.';
+    }
+    if (!is_dir($dest_dir) && !@mkdir($dest_dir, 0755, true)) {
+        $zip->close();
+        return 'Failed to create extraction directory.';
+    }
+    $dest_real = realpath($dest_dir);
+    if ($dest_real === false) {
+        $zip->close();
+        return 'Invalid extraction directory.';
+    }
+    $dest_prefix = rtrim($dest_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+    $total_bytes = 0;
+    $entries = [];
+
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $stat = $zip->statIndex($i);
+        if (!$stat) {
+            $zip->close();
+            return 'Corrupt ZIP entry metadata.';
+        }
+        $name = str_replace('\\', '/', (string)$stat['name']);
+        if ($name === '' || strpos($name, "\0") !== false) {
+            $zip->close();
+            return 'Invalid ZIP entry name.';
+        }
+        if ($name[0] === '/' || preg_match('/^[a-zA-Z]:/', $name)) {
+            $zip->close();
+            return 'Absolute path detected in ZIP archive.';
+        }
+        $is_dir = substr($name, -1) === '/';
+        $parts = explode('/', trim($name, '/'));
+        foreach ($parts as $part) {
+            if ($part === '..') {
+                $zip->close();
+                return 'Path traversal detected in ZIP archive.';
+            }
+        }
+        $external_attr = 0;
+        $opsys = 0;
+        if ($zip->getExternalAttributesIndex($i, $opsys, $external_attr) && $opsys === ZipArchive::OPSYS_UNIX) {
+            $mode = ($external_attr >> 16) & 0170000;
+            if ($mode === 0120000 || $mode === 0060000 || $mode === 0020000 || $mode === 0010000 || $mode === 0140000) {
+                $zip->close();
+                return 'Unsupported symlink or special file detected in ZIP archive.';
+            }
+        }
+        $entry_size = (int)($stat['size'] ?? 0);
+        if ($entry_size < 0 || ($total_bytes + $entry_size) > $max_total_bytes) {
+            $zip->close();
+            return 'ZIP archive exceeds maximum allowed uncompressed size.';
+        }
+        $total_bytes += $entry_size;
+        $entries[] = ['index' => $i, 'name' => ltrim(implode('/', array_filter($parts, fn($p) => $p !== '' && $p !== '.')), '/'), 'is_dir' => $is_dir];
+    }
+
+    foreach ($entries as $entry) {
+        if ($entry['name'] === '') {
+            continue;
+        }
+        $target = $dest_prefix . str_replace('/', DIRECTORY_SEPARATOR, $entry['name']);
+        if ($entry['is_dir']) {
+            if (!is_dir($target) && !@mkdir($target, 0755, true)) {
+                $zip->close();
+                return 'Failed to create directory from ZIP archive.';
+            }
+            continue;
+        }
+        $parent = dirname($target);
+        if (!is_dir($parent) && !@mkdir($parent, 0755, true)) {
+            $zip->close();
+            return 'Failed to create parent directory from ZIP archive.';
+        }
+        $parent_real = realpath($parent);
+        if ($parent_real === false || strpos(rtrim($parent_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR, $dest_prefix) !== 0) {
+            $zip->close();
+            return 'Extraction path escaped target directory.';
+        }
+        $stream = $zip->getStream($zip->getNameIndex($entry['index']));
+        if ($stream === false) {
+            $zip->close();
+            return 'Failed to read ZIP entry stream.';
+        }
+        $out = @fopen($target, 'wb');
+        if ($out === false) {
+            fclose($stream);
+            $zip->close();
+            return 'Failed to write extracted file.';
+        }
+        while (!feof($stream)) {
+            $chunk = fread($stream, 8192);
+            if ($chunk === false || fwrite($out, $chunk) === false) {
+                fclose($stream);
+                fclose($out);
+                $zip->close();
+                return 'Failed while extracting ZIP entry.';
+            }
+        }
+        fclose($stream);
+        fclose($out);
+    }
+
+    $zip->close();
+    return true;
+}
+
+function tgnp_copy_directory($src, $dst) {
+    if (!is_dir($src)) {
+        return false;
+    }
+    if (!is_dir($dst) && !@mkdir($dst, 0755, true)) {
+        return false;
+    }
+    foreach (scandir($src) as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $from = $src . DIRECTORY_SEPARATOR . $item;
+        $to = $dst . DIRECTORY_SEPARATOR . $item;
+        if (is_link($from)) {
+            continue;
+        }
+        if (is_dir($from)) {
+            if (!tgnp_copy_directory($from, $to)) {
+                return false;
+            }
+        } else {
+            if (!@copy($from, $to)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /**
@@ -558,96 +853,119 @@ function tgnp_create_backup() {
 }
 
 /**
- * Restore the plugin from a backup zip.
+ * Restore the plugin from a backup zip (validated path & ZipSlip safe).
  */
 function tgnp_restore_from_backup($backup_path) {
-    if (!class_exists('ZipArchive') || !file_exists($backup_path)) {
+    if (!class_exists('ZipArchive') || !is_file($backup_path)) {
+        return false;
+    }
+
+    $backup_real = realpath($backup_path);
+    $backup_dir_real = realpath(tgnp_get_backup_dir());
+    if ($backup_real === false || $backup_dir_real === false || strpos($backup_real, rtrim($backup_dir_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR) !== 0) {
         return false;
     }
 
     $plugin_dir = tgnp_get_plugin_dir();
-    
-    // 1. Clear the current plugin directory
-    tgnp_delete_directory($plugin_dir);
-    @mkdir($plugin_dir, 0755, true); // Recreate the empty dir
-
-    // 2. Extract backup
-    $zip = new ZipArchive();
-    if ($zip->open($backup_path) === TRUE) {
-        $zip->extractTo($plugin_dir);
-        $zip->close();
-        return true;
+    $staging_dir = tgnp_get_backup_dir() . 'tgnp-restore-' . bin2hex(random_bytes(4)) . '/';
+    if (tgnp_safe_extract_zip($backup_real, $staging_dir) !== true) {
+        tgnp_delete_directory($staging_dir);
+        return false;
     }
-    return false;
+
+    tgnp_delete_directory($plugin_dir);
+    @mkdir($plugin_dir, 0755, true);
+    $ok = tgnp_copy_directory($staging_dir, $plugin_dir);
+    tgnp_delete_directory($staging_dir);
+    return $ok;
 }
 
 /**
- * Download and install the update from a zip URL.
+ * Download, validate, and install the update from an allowlisted HTTPS zip URL.
  */
 function tgnp_install_update_from_zip($download_url) {
     if (!class_exists('ZipArchive')) {
         return "ZipArchive class is not available.";
     }
-
-    $plugin_dir = tgnp_get_plugin_dir();
-    $temp_zip = tgnp_get_backup_dir() . 'tgnp-update.zip';
-
-    // 1. Download the zip file
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $download_url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-    curl_setopt($ch, CURLOPT_USERAGENT, 'PipraPay Plugin Update Checker');
-    $zip_data = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($http_code != 200 || $zip_data === false) {
-        return "Failed to download update file (HTTP code: {$http_code}).";
+    if (!tgnp_is_allowed_update_url($download_url)) {
+        return "Download URL is not from a trusted HTTPS update host.";
     }
 
-    if (file_put_contents($temp_zip, $zip_data) === false) {
+    $plugin_dir = tgnp_get_plugin_dir();
+    $backup_dir = tgnp_get_backup_dir();
+    $token = bin2hex(random_bytes(6));
+    $temp_zip = $backup_dir . 'tgnp-update-' . $token . '.zip';
+    $temp_extract_dir = $backup_dir . 'tgnp-extract-' . $token . '/';
+    $max_download_bytes = 25 * 1024 * 1024;
+
+    $ch = curl_init();
+    $curl_opts = [
+        CURLOPT_URL => $download_url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 5,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT => 60,
+        CURLOPT_USERAGENT => 'PipraPay Plugin Update Checker',
+        CURLOPT_NOPROGRESS => false,
+        CURLOPT_PROGRESSFUNCTION => function($resource, $download_size, $downloaded) use ($max_download_bytes) {
+            return ($download_size > $max_download_bytes || $downloaded > $max_download_bytes) ? 1 : 0;
+        },
+    ];
+    if (defined('CURLPROTO_HTTPS')) {
+        $curl_opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        $curl_opts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTPS;
+    }
+    curl_setopt_array($ch, $curl_opts);
+    $zip_data = curl_exec($ch);
+    $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $effective_url = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+    $curl_error = curl_error($ch);
+    curl_close($ch);
+
+    if ($zip_data === false || $http_code !== 200) {
+        return "Failed to download update file (HTTP code: {$http_code}" . ($curl_error ? ", {$curl_error}" : "") . ").";
+    }
+    if (!tgnp_is_allowed_update_url($effective_url)) {
+        return "Update redirect target is not a trusted HTTPS host.";
+    }
+    if (strlen($zip_data) === 0 || strlen($zip_data) > $max_download_bytes) {
+        return "Downloaded update file size is invalid.";
+    }
+
+    if (@file_put_contents($temp_zip, $zip_data) === false) {
         return "Failed to save temporary update file.";
     }
 
-    // 2. Clear the plugin directory
+    $extract_result = tgnp_safe_extract_zip($temp_zip, $temp_extract_dir);
+    @unlink($temp_zip);
+    if ($extract_result !== true) {
+        tgnp_delete_directory($temp_extract_dir);
+        return $extract_result;
+    }
+
+    $source_dir = $temp_extract_dir;
+    $root_items = array_values(array_filter(scandir($temp_extract_dir) ?: [], fn($i) => $i !== '.' && $i !== '..'));
+    if (count($root_items) === 1 && is_dir($temp_extract_dir . $root_items[0])) {
+        $source_dir = $temp_extract_dir . $root_items[0];
+    }
+
+    if (!is_file($source_dir . '/functions.php') || !is_file($source_dir . '/meta.json')) {
+        tgnp_delete_directory($temp_extract_dir);
+        return "Update archive does not appear to be a valid plugin package (missing functions.php or meta.json).";
+    }
+
     tgnp_delete_directory($plugin_dir);
     @mkdir($plugin_dir, 0755, true);
+    $copied = tgnp_copy_directory($source_dir, $plugin_dir);
+    tgnp_delete_directory($temp_extract_dir);
 
-    // 3. Extract the new version
-    $zip = new ZipArchive();
-    if ($zip->open($temp_zip) === TRUE) {
-        // Check if the zip has a root folder
-        $root_dir = $zip->getNameIndex(0);
-        
-        if (substr_count($root_dir, '/') == 1 && substr($root_dir, -1) == '/') {
-            // Contains a root folder, extract to a temp location and move files
-            $temp_extract_dir = tgnp_get_backup_dir() . 'tgnp-extract/';
-            tgnp_delete_directory($temp_extract_dir); // Clear old
-            
-            $zip->extractTo($temp_extract_dir);
-            $zip->close();
-            
-            // Move files from /.../tgnp-extract/plugin-root-folder/ to /.../plugin_dir/
-            $files = scandir($temp_extract_dir . $root_dir);
-            foreach ($files as $file) {
-                if ($file == '.' || $file == '..') continue;
-                @rename($temp_extract_dir . $root_dir . $file, $plugin_dir . '/' . $file);
-            }
-            tgnp_delete_directory($temp_extract_dir);
-            
-        } else {
-            // No root folder, extract directly
-            $zip->extractTo($plugin_dir);
-            $zip->close();
-        }
-        
-        @unlink($temp_zip); // Delete the temp update zip
-        return true;
-    } else {
-        @unlink($temp_zip);
-        return "Failed to open the downloaded zip file.";
+    if (!$copied) {
+        return "Failed to copy validated update files into plugin directory.";
     }
+    return true;
 }
 
 function tgnp_check_for_github_updates() {
@@ -657,6 +975,9 @@ function tgnp_check_for_github_updates() {
     curl_setopt_array($ch, [
         CURLOPT_URL => $api_url,
         CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_TIMEOUT => 15,
         CURLOPT_USERAGENT => 'PipraPay Plugin Update Checker'
     ]);
     $response = curl_exec($ch);
@@ -680,13 +1001,11 @@ function tgnp_check_for_github_updates() {
             if (empty($download_url) && isset($release_data['zipball_url'])) {
                  $download_url = $release_data['zipball_url'];
             }
+            if (!tgnp_is_allowed_update_url($download_url)) {
+                $download_url = '';
+            }
 
-            $html_changelog = $release_data['body'] ?? '';
-            // Basic formatting
-            $html_changelog = preg_replace('/^### (.*)$/m', '<h5>$1</h5>', $html_changelog);
-            $html_changelog = preg_replace('/\*\*(.*?)\*\*/', '<strong>$1</strong>', $html_changelog);
-            $html_changelog = preg_replace('/^[-*]\s+(.*)$/m', '<li>$1</li>', $html_changelog);
-            $html_changelog = nl2br($html_changelog);
+            $html_changelog = tgnp_format_safe_changelog($release_data['body'] ?? '');
 
             return [
                 'new_version' => $latest_version,
@@ -713,6 +1032,8 @@ function tgnp_check_for_refat_server_updates() {
     curl_setopt($ch, CURLOPT_POST, 1);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($payload));
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
     curl_setopt($ch, CURLOPT_TIMEOUT, 15);
     $result = curl_exec($ch);
     curl_close($ch);
@@ -728,12 +1049,13 @@ function tgnp_check_for_refat_server_updates() {
         $changelog = '';
 
         if (isset($data->sections) && isset($data->sections->changelog)) {
-            $changelog = $data->sections->changelog;
+            $changelog = tgnp_format_safe_changelog(strip_tags((string)$data->sections->changelog));
         }
+        $download_url = isset($data->package) && tgnp_is_allowed_update_url($data->package) ? (string)$data->package : '';
 
         return [
-            'new_version' => $data->new_version,
-            'download_url' => $data->package,
+            'new_version' => (string)($data->new_version ?? ''),
+            'download_url' => $download_url,
             'changelog' => $changelog
         ];
     }
