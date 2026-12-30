@@ -8,7 +8,7 @@ add_action('pp_transaction_ipn', 'telegram_bot_notification_pro_transaction_admi
 add_action('pp_invoice_ipn', 'telegram_bot_notification_pro_invoice_admin_ipn');
 
 // --- Constants for Update Process ---
-define('TGNP_CURRENT_VERSION', '2.2.2');
+define('TGNP_CURRENT_VERSION', '2.2.3');
 define('TGNP_GITHUB_REPO', 'refatbd/PipraPay-bot-notification-pro');
 define('TGNP_REFAT_SERVER_URL', 'https://wordpress.refat.ovh/api/update.php');
 define('TGNP_PLUGIN_SLUG', 'telegram-bot-notification-pro');
@@ -16,7 +16,7 @@ define('TGNP_PLUGIN_SLUG', 'telegram-bot-notification-pro');
 // --- Security & Networking Helpers ---
 
 function tgnp_require_admin_request() {
-    global $global_user_login;
+    global $global_user_login, $global_auth_via_cookie;
 
     if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
         http_response_code(405);
@@ -24,23 +24,22 @@ function tgnp_require_admin_request() {
         exit();
     }
 
-    if (!isset($global_user_login) || $global_user_login !== true) {
-        http_response_code(403);
+    if (!isset($global_user_login) || $global_user_login !== true || ($global_auth_via_cookie ?? false) !== true) {
+        http_response_code(401);
         echo json_encode(['status' => false, 'message' => 'Unauthorized access.']);
         exit();
     }
 
-    $expected_host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
-    foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $header) {
-        if (!empty($_SERVER[$header])) {
-            $parsed_host = strtolower((string)(parse_url($_SERVER[$header], PHP_URL_HOST) ?? ''));
-            if ($expected_host !== '' && $parsed_host !== '' && !hash_equals($expected_host, $parsed_host)) {
-                http_response_code(403);
-                echo json_encode(['status' => false, 'message' => 'Cross-origin request rejected.']);
-                exit();
-            }
-            break;
-        }
+    if (function_exists('pp_is_2fa_enabled') && pp_is_2fa_enabled() && function_exists('pp_is_2fa_verified') && !pp_is_2fa_verified()) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Two-factor authentication required.']);
+        exit();
+    }
+
+    if (function_exists('pp_verify_csrf_request') && !pp_verify_csrf_request()) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Invalid CSRF token.']);
+        exit();
     }
 }
 
@@ -63,14 +62,70 @@ function tgnp_is_allowed_update_url($url) {
         return false;
     }
     $host = strtolower($parts['host'] ?? '');
-    $allowed_hosts = [
-        'github.com',
-        'api.github.com',
-        'codeload.github.com',
-        'objects.githubusercontent.com',
-        'wordpress.refat.ovh',
-    ];
-    return in_array($host, $allowed_hosts, true);
+    $path = (string)($parts['path'] ?? '');
+    $repo = TGNP_GITHUB_REPO;
+
+    if ($host === 'github.com' && strpos($path, "/{$repo}/releases/download/") === 0) {
+        return true;
+    }
+    if ($host === 'api.github.com' && strpos($path, "/repos/{$repo}/zipball") === 0) {
+        return true;
+    }
+    if ($host === 'codeload.github.com' && strpos($path, "/{$repo}/") === 0) {
+        return true;
+    }
+    if ($host === 'objects.githubusercontent.com') {
+        return true;
+    }
+    if ($host === 'wordpress.refat.ovh') {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Resolve host to public-only IPv4/IPv6 addresses (fail-closed against SSRF & DNS rebinding).
+ * Returns array of validated IP strings, or [] if unsafe/unresolvable.
+ */
+function tgnp_resolve_public_ips($host) {
+    $host = strtolower(trim((string)$host, '[]'));
+    if ($host === '' || $host === 'localhost' || substr($host, -6) === '.local' || substr($host, -10) === '.localhost') {
+        return [];
+    }
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        return (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false) ? [$host] : [];
+    }
+    $ips = [];
+    if (function_exists('dns_get_record')) {
+        $records_a = @dns_get_record($host, DNS_A);
+        if (is_array($records_a)) {
+            foreach ($records_a as $rec) {
+                if (!empty($rec['ip'])) $ips[] = (string)$rec['ip'];
+            }
+        }
+        $records_aaaa = @dns_get_record($host, DNS_AAAA);
+        if (is_array($records_aaaa)) {
+            foreach ($records_aaaa as $rec) {
+                if (!empty($rec['ipv6'])) $ips[] = (string)$rec['ipv6'];
+            }
+        }
+    }
+    if (empty($ips)) {
+        $fallback = @gethostbynamel($host);
+        if (is_array($fallback)) {
+            $ips = $fallback;
+        }
+    }
+    $ips = array_values(array_unique($ips));
+    if (empty($ips)) {
+        return []; // Fail-closed when DNS cannot be resolved
+    }
+    foreach ($ips as $ip) {
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return []; // Fail-closed if ANY resolved record is private/reserved
+        }
+    }
+    return $ips;
 }
 
 function tgnp_is_safe_remote_endpoint_url($url) {
@@ -89,20 +144,47 @@ function tgnp_is_safe_remote_endpoint_url($url) {
         return false;
     }
     $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
-    if ($host === '' || $host === 'localhost' || substr($host, -6) === '.local') {
-        return false;
+    return !empty(tgnp_resolve_public_ips($host));
+}
+
+function tgnp_escape_markdown($text) {
+    return preg_replace('/([_*`\[\]\\])/', '\\\\$1', (string)$text);
+}
+
+function tgnp_check_and_store_nonce($signature) {
+    $dir = tgnp_get_backup_dir();
+    $file = $dir . 'tgnp-nonces.json';
+    $fp = @fopen($file, 'cb+');
+    if (!$fp) {
+        return true; // Do not hard-block if disk is read-only, timestamp window still applies
     }
-    if (filter_var($host, FILTER_VALIDATE_IP)) {
-        return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    @flock($fp, LOCK_EX);
+    $raw = stream_get_contents($fp);
+    $cache = json_decode((string)$raw, true);
+    if (!is_array($cache)) {
+        $cache = [];
     }
-    $resolved = @gethostbynamel($host);
-    if (is_array($resolved) && !empty($resolved)) {
-        foreach ($resolved as $ip) {
-            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-                return false;
-            }
+    $now = time();
+    foreach ($cache as $k => $exp) {
+        if ((int)$exp < $now) {
+            unset($cache[$k]);
         }
     }
+    $hash = hash('sha256', (string)$signature);
+    if (isset($cache[$hash])) {
+        @flock($fp, LOCK_UN);
+        @fclose($fp);
+        return false; // Replay detected
+    }
+    $cache[$hash] = $now + 600;
+    if (count($cache) > 2000) {
+        $cache = array_slice($cache, -1000, null, true);
+    }
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, json_encode($cache));
+    @flock($fp, LOCK_UN);
+    @fclose($fp);
     return true;
 }
 
@@ -124,26 +206,37 @@ function tgnp_sign_payload($payload, $secret) {
 }
 
 function tgnp_verify_signature($payload, $signature, $secret) {
-    if (!is_array($payload) || !is_string($signature) || $signature === '' || !is_string($secret) || $secret === '') {
+    if (!is_array($payload) || !is_string($signature) || $signature === '' || !is_string($secret) || strlen($secret) < 32) {
         return false;
     }
-    if (isset($payload['timestamp'])) {
-        $ts = (int)$payload['timestamp'];
-        if ($ts <= 0 || abs(time() - $ts) > 300) {
-            return false;
-        }
+    // Mandatory timestamp within +/- 300s to prevent replay attacks
+    if (!isset($payload['timestamp']) || !is_numeric($payload['timestamp'])) {
+        return false;
+    }
+    $ts = (int)$payload['timestamp'];
+    if ($ts <= 0 || abs(time() - $ts) > 300) {
+        return false;
     }
     ksort($payload);
     $calculated = hash_hmac('sha256', json_encode($payload), $secret);
-    return hash_equals($calculated, $signature);
+    if (!hash_equals($calculated, $signature)) {
+        return false;
+    }
+    return tgnp_check_and_store_nonce($signature);
 }
 
 function tgnp_send_remote_request($url, $action, $data, $secret) {
-    if (!tgnp_is_safe_remote_endpoint_url($url)) {
+    $parts = parse_url(trim((string)$url));
+    if (!is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https' || isset($parts['user']) || isset($parts['pass']) || (isset($parts['port']) && (int)$parts['port'] !== 443)) {
         return ['status' => false, 'message' => 'Remote URL blocked: only public HTTPS endpoints are allowed.'];
     }
+    $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
+    $ips = tgnp_resolve_public_ips($host);
+    if (empty($ips)) {
+        return ['status' => false, 'message' => 'Remote URL blocked: host did not resolve to a public IP address.'];
+    }
 
-    $payload = array_merge(['action' => $action, 'timestamp' => time()], $data);
+    $payload = array_merge(['action' => $action, 'timestamp' => time(), 'nonce' => bin2hex(random_bytes(8))], $data);
     $signature = tgnp_sign_payload($payload, $secret);
     
     $post_data = [
@@ -153,6 +246,8 @@ function tgnp_send_remote_request($url, $action, $data, $secret) {
     ];
 
     $ch = curl_init($url);
+    $pinned_ip = $ips[0];
+    $resolve_ip = strpos($pinned_ip, ':') !== false ? "[{$pinned_ip}]" : $pinned_ip;
     $curl_opts = [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
@@ -162,6 +257,7 @@ function tgnp_send_remote_request($url, $action, $data, $secret) {
         CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_RESOLVE => ["{$host}:443:{$resolve_ip}"],
     ];
     if (defined('CURLPROTO_HTTPS')) {
         $curl_opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
@@ -346,12 +442,18 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         if (!is_array($settings)) $settings = [];
 
         $chat_ids = [];
-        if (isset($_POST['chat_ids'])) {
+        if (isset($_POST['chat_ids']) && is_array($_POST['chat_ids'])) {
             foreach ($_POST['chat_ids'] as $chat_id_data) {
-                if (empty($chat_id_data['id'])) continue;
+                if (!is_array($chat_id_data)) continue;
+                $raw_cid = trim((string)($chat_id_data['id'] ?? ''));
+                if ($raw_cid === '') continue;
+                if (!preg_match('/^-?\d{5,20}$/', $raw_cid)) {
+                    echo json_encode(['status' => false, 'message' => 'Invalid Telegram Chat ID format.']);
+                    exit();
+                }
                 $chat_ids[] = [
-                    'id' => escape_string($chat_id_data['id']),
-                    'name' => escape_string($chat_id_data['name']),
+                    'id' => $raw_cid,
+                    'name' => substr(trim((string)($chat_id_data['name'] ?? '')), 0, 80),
                     'enabled' => isset($chat_id_data['enabled']) ? 'true' : 'false'
                 ];
             }
@@ -363,7 +465,13 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         $site_name = trim((string)($_POST['site_name'] ?? 'My Store'));
         $site_identifier = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($_POST['site_identifier'] ?? 'store_1'));
         $hub_url = trim((string)($_POST['hub_url'] ?? ''));
-        $api_secret = trim((string)($_POST['api_secret'] ?? ''));
+        $posted_secret = trim((string)($_POST['api_secret'] ?? ''));
+        $api_secret = $posted_secret !== '' ? $posted_secret : (string)($settings['api_secret'] ?? '');
+
+        if (in_array($operation_mode, ['hub', 'node'], true) && strlen($api_secret) < 32) {
+            echo json_encode(['status' => false, 'message' => 'API Secret Key must be at least 32 characters for Hub/Node mode.']);
+            exit();
+        }
 
         if ($hub_url !== '' && !tgnp_is_safe_remote_endpoint_url($hub_url)) {
             echo json_encode(['status' => false, 'message' => 'Hub URL must be a valid public HTTPS URL.']);
@@ -407,14 +515,18 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
     
     // 4. Register Node
     if ($action === 'register_node') {
+        $settings = pp_get_plugin_setting($plugin_slug);
+        if (!is_array($settings)) $settings = [];
+
         $hub_url = trim((string)($_POST['hub_url'] ?? ''));
-        $api_secret = trim((string)($_POST['api_secret'] ?? ''));
+        $posted_secret = trim((string)($_POST['api_secret'] ?? ''));
+        $api_secret = $posted_secret !== '' ? $posted_secret : (string)($settings['api_secret'] ?? '');
         $site_identifier = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($_POST['site_identifier'] ?? ''));
         $site_name = trim((string)($_POST['site_name'] ?? ''));
         
         $hub_url_clean = rtrim($hub_url, '/');
-        if (!tgnp_is_safe_remote_endpoint_url($hub_url_clean) || $api_secret === '' || $site_identifier === '') {
-            echo json_encode(['status' => false, 'message' => 'Invalid Hub URL (must be public HTTPS), API secret, or site identifier.']);
+        if (!tgnp_is_safe_remote_endpoint_url($hub_url_clean) || strlen($api_secret) < 32 || $site_identifier === '') {
+            echo json_encode(['status' => false, 'message' => 'Invalid Hub URL (must be public HTTPS), API secret (min 32 chars), or site identifier.']);
             exit();
         }
         $target = $hub_url_clean . "/pp-content/plugins/modules/telegram-bot-notification-pro/ipn.php?telegram-bot-notification-pro=true";
@@ -487,13 +599,30 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         exit();
     }
 
-    // 7. Install Update
+    // 7. Install Update (server-verified release source only)
     if ($action === 'install_update') {
-        $download_url = trim((string)($_POST['download_url'] ?? ''));
+        $source = strtolower(trim((string)($_POST['source'] ?? '')));
+        $release = null;
+        if ($source === 'github') {
+            $release = tgnp_check_for_github_updates();
+        } elseif ($source === 'refat') {
+            $release = tgnp_check_for_refat_server_updates();
+        } else {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Invalid update source specified.']);
+            exit();
+        }
 
+        if (!$release || empty($release['new_version']) || !version_compare((string)$release['new_version'], TGNP_CURRENT_VERSION, '>')) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'No newer update is currently available from the selected source.']);
+            exit();
+        }
+
+        $download_url = trim((string)($release['download_url'] ?? ''));
         if (!tgnp_is_allowed_update_url($download_url)) {
             http_response_code(400);
-            echo json_encode(['status' => false, 'message' => 'Download URL is not permitted. Only trusted HTTPS update hosts are allowed.']);
+            echo json_encode(['status' => false, 'message' => 'Download URL is not permitted. Only official HTTPS update hosts are allowed.']);
             exit();
         }
 
@@ -508,15 +637,12 @@ if (isset($_POST['telegram-bot-notification-pro-action'])) {
         $install_result = tgnp_install_update_from_zip($download_url);
 
         if ($install_result === true) {
-            // 3. Success: Delete backup
             @unlink($backup_path);
             echo json_encode(['status' => true, 'message' => 'Update installed successfully.']);
         } else {
-            // 4. Failure: Restore from backup only if live directory was touched
-            if (is_file($backup_path) && (!file_exists(tgnp_get_plugin_dir() . '/functions.php'))) {
+            if (is_file($backup_path) && !file_exists(tgnp_get_plugin_dir() . '/functions.php')) {
                 tgnp_restore_from_backup($backup_path);
             }
-            @unlink($backup_path);
             echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result]);
         }
         exit();
@@ -535,8 +661,8 @@ function send_telegram_bot_notification_pro($message, $reply_markup = null) {
     
     $chat_ids = isset($settings['chat_ids_json']) ? json_decode($settings['chat_ids_json'], true) : [];
     
-    // Append Site Name
-    $site_name = $settings['site_name'] ?? 'PipraPay';
+    // Append Site Name (escaped for Markdown)
+    $site_name = tgnp_escape_markdown($settings['site_name'] ?? 'PipraPay');
     $message .= "\n\n----------\n🔗 *From:* " . $site_name;
 
     foreach ($chat_ids as $chat) {
@@ -585,15 +711,15 @@ function telegram_bot_notification_pro_transaction_admin_ipn($transaction_id) {
     $message_template = !empty($settings[$template_key]) ? $settings[$template_key] : $default_templates[$status_lower];
 
     $placeholders = [
-        'amount'          => $t['transaction_amount'],
-        'currency'        => $t['transaction_currency'],
-        'customer_name'   => $t['c_name'],
-        'payment_method'  => $payment_method,
-        'sender_number'   => $sender_number,
-        'date'            => $created_at,
-        'payment_id'      => $payment_id,
-        'gateway_trx_id'  => $transaction_id_from_gateway,
-        'status'          => $status,
+        'amount'          => tgnp_escape_markdown($t['transaction_amount']),
+        'currency'        => tgnp_escape_markdown($t['transaction_currency']),
+        'customer_name'   => tgnp_escape_markdown($t['c_name']),
+        'payment_method'  => tgnp_escape_markdown($payment_method),
+        'sender_number'   => tgnp_escape_markdown($sender_number),
+        'date'            => tgnp_escape_markdown($created_at),
+        'payment_id'      => tgnp_escape_markdown($payment_id),
+        'gateway_trx_id'  => tgnp_escape_markdown($transaction_id_from_gateway),
+        'status'          => tgnp_escape_markdown($status),
     ];
 
     $message = tgnp_parse_template($message_template, $placeholders);
@@ -828,22 +954,26 @@ function tgnp_create_backup() {
         return false;
     }
 
-    $backup_file = $backup_dir . TGNP_PLUGIN_SLUG . '-backup-' . time() . '.zip';
+    $backup_file = $backup_dir . TGNP_PLUGIN_SLUG . '-backup-' . time() . '-' . bin2hex(random_bytes(6)) . '.zip';
     
     $zip = new ZipArchive();
     if ($zip->open($backup_file, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== TRUE) {
         return false;
     }
 
+    $plugin_dir_real = realpath($plugin_dir);
     $files = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($plugin_dir),
+        new RecursiveDirectoryIterator($plugin_dir, FilesystemIterator::SKIP_DOTS),
         RecursiveIteratorIterator::LEAVES_ONLY
     );
 
     foreach ($files as $name => $file) {
-        if (!$file->isDir()) {
-            $filePath = $file->getRealPath();
-            $relativePath = substr($filePath, strlen($plugin_dir) + 1);
+        if ($file->isLink() || $file->isDir()) {
+            continue;
+        }
+        $filePath = $file->getRealPath();
+        if ($filePath !== false && $plugin_dir_real !== false) {
+            $relativePath = substr($filePath, strlen($plugin_dir_real) + 1);
             $zip->addFile($filePath, $relativePath);
         }
     }

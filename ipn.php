@@ -1,30 +1,27 @@
 <?php
-
-// Standard PipraPay loader to ensure the environment is ready
-if (file_exists(__DIR__."/../../../../pp-config.php")) {
-    if (file_exists(__DIR__.'/../../../../maintenance.lock')) {
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-maintenance.php')) {
-           include(__DIR__."/../../../../pp-include/pp-maintenance.php");
-        } else {
-            die('System is under maintenance. Please try again later.');
-        }
-        exit();
-    } else {
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-controller.php')) { include(__DIR__."/../../../../pp-include/pp-controller.php"); } 
-        else { exit(); }
-        
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-model.php')) { include(__DIR__."/../../../../pp-include/pp-model.php"); } 
-        else { exit(); }
-
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-view.php')) { include(__DIR__."/../../../../pp-include/pp-view.php"); } 
-        else { exit(); }
-    }
-} else {
+// Early bailout for requests missing expected plugin entry parameters
+if (!isset($_POST['telegram-bot-notification-pro-api']) && !isset($_GET['telegram-bot-notification-pro'])) {
+    http_response_code(400);
     exit();
 }
 
-if (!defined('pp_allowed_access')) {
-    die('Direct access not allowed');
+define('pp_allowed_access', true);
+define('pp_skip_model_dispatch', true);
+
+// Standard PipraPay loader to ensure the environment is ready
+$pp_root = dirname(__DIR__, 4);
+if (file_exists($pp_root . "/pp-config.php")) {
+    if (file_exists($pp_root . '/maintenance.lock')) {
+        die('System is under maintenance. Please try again later.');
+    }
+    require_once $pp_root . "/pp-config.php";
+    if (file_exists($pp_root . '/pp-include/pp-controller.php')) {
+        include_once $pp_root . "/pp-include/pp-controller.php";
+    } else {
+        exit();
+    }
+} else {
+    exit();
 }
 
 // Ensure functions are loaded
@@ -43,7 +40,8 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
     $settings = pp_get_plugin_setting($plugin_slug);
     $my_secret = $settings['api_secret'] ?? '';
 
-    if (empty($my_secret)) {
+    if (strlen((string)$my_secret) < 32) {
+        http_response_code(503);
         echo json_encode(['status' => false, 'message' => 'Server misconfigured']);
         exit();
     }
@@ -82,15 +80,22 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
             'connected_at' => date('Y-m-d H:i:s')
         ];
 
-        // Update if exists, else add
+        // Add only if new; prevent silent overwrite of an existing node's host URL
         $found = false;
         foreach ($nodes as &$node) {
-            if ($node['site_identifier'] === $new_node['site_identifier']) {
-                $node = $new_node;
+            if (($node['site_identifier'] ?? '') === $new_node['site_identifier']) {
+                if (strcasecmp((string)($node['site_url'] ?? ''), $new_node['site_url']) !== 0) {
+                    http_response_code(409);
+                    echo json_encode(['status' => false, 'message' => 'Node identifier already registered to a different URL. Remove it from Hub first.']);
+                    exit();
+                }
+                $node['site_name'] = $new_node['site_name'];
+                $node['connected_at'] = $new_node['connected_at'];
                 $found = true;
                 break;
             }
         }
+        unset($node);
         if (!$found) $nodes[] = $new_node;
 
         $settings['connected_nodes_json'] = json_encode($nodes);
@@ -124,6 +129,11 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
 
     // --- Action: Confirm Transaction (Node Side) ---
     if ($action === 'confirm_transaction') {
+        if (($settings['enable_confirm_button'] ?? 'false') !== 'true') {
+            http_response_code(403);
+            echo json_encode(['status' => false, 'message' => 'Confirm button is disabled.']);
+            exit();
+        }
         $transaction_id = (string)($payload['transaction_id'] ?? '');
         if ($transaction_id === '' || !preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $transaction_id)) {
             http_response_code(400);
@@ -131,13 +141,13 @@ if (isset($_POST['telegram-bot-notification-pro-api'])) {
             exit();
         }
 
-        if (pp_set_transaction_status($transaction_id, 'completed')) {
+        if (tgnp_confirm_pending_transaction($transaction_id)) {
             if (function_exists('pp_trigger_hook')) {
                 pp_trigger_hook('pp_transaction_ipn', $transaction_id);
             }
             echo json_encode(['status' => true, 'message' => 'Confirmed']);
         } else {
-            echo json_encode(['status' => false, 'message' => 'Failed']);
+            echo json_encode(['status' => false, 'message' => 'Transaction is not pending or update failed']);
         }
         exit();
     }
@@ -155,18 +165,17 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
     $settings = pp_get_plugin_setting($plugin_slug);
     $bot_token = $settings['bot_token'] ?? '';
 
-    if (empty($bot_token)) {
+    if (empty($bot_token) || ($settings['operation_mode'] ?? 'standalone') === 'node') {
+        http_response_code(403);
         exit();
     }
 
-    // Verify Telegram secret token header when configured (prevents forged webhook calls).
+    // Fail-closed Telegram secret token verification
     $expected_webhook_secret = (string)($settings['webhook_secret'] ?? '');
-    if ($expected_webhook_secret !== '') {
-        $provided_secret = (string)($_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '');
-        if ($provided_secret === '' || !hash_equals($expected_webhook_secret, $provided_secret)) {
-            http_response_code(403);
-            exit();
-        }
+    $provided_secret = (string)($_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '');
+    if ($expected_webhook_secret === '' || $provided_secret === '' || !hash_equals($expected_webhook_secret, $provided_secret)) {
+        http_response_code(403);
+        exit();
     }
 
     $update = json_decode(file_get_contents('php://input'), true);
@@ -237,6 +246,10 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
 
         // 2. Final Confirmation: cf|{site_id}|{trx_id}
         elseif (strpos($data, 'cf|') === 0) {
+            if (($settings['enable_confirm_button'] ?? 'false') !== 'true') {
+                tgnp_call_telegram_api($bot_token, 'answerCallbackQuery', ['callback_query_id' => $callback_id, 'text' => 'Confirm button is disabled.', 'show_alert' => true]);
+                exit();
+            }
             $parts = explode('|', $data);
             $site_id = (string)($parts[1] ?? '');
             $trx_id = (string)($parts[2] ?? '');
@@ -250,10 +263,11 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
             $fail_msg = "Failed";
 
             if ($site_id === 'local' || $site_id === ($settings['site_identifier'] ?? '')) {
-                // Local Execution
-                if (pp_set_transaction_status($trx_id, 'completed')) {
+                if (tgnp_confirm_pending_transaction($trx_id)) {
                     if (function_exists('pp_trigger_hook')) pp_trigger_hook('pp_transaction_ipn', $trx_id);
                     $success = true;
+                } else {
+                    $fail_msg = "Transaction is not pending";
                 }
             } else {
                 // Remote Execution via API
@@ -282,8 +296,12 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
         // 3. Cancel Confirmation: cx|...
         elseif (strpos($data, 'cx|') === 0) {
              $parts = explode('|', $data);
-             $site_id = $parts[1];
-             $trx_id = $parts[2];
+             $site_id = (string)($parts[1] ?? '');
+             $trx_id = (string)($parts[2] ?? '');
+             if (!preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $site_id) || !preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $trx_id)) {
+                 tgnp_call_telegram_api($bot_token, 'answerCallbackQuery', ['callback_query_id' => $callback_id, 'text' => 'Invalid request data.', 'show_alert' => true]);
+                 exit();
+             }
              
              // Revert text
              $original_text = preg_replace("/\n\n\*⚠️ Are you sure.*\*/", "", $cq['message']['text']);
@@ -411,12 +429,34 @@ if (isset($_GET['telegram-bot-notification-pro'])) {
 // 3. INTERNAL HELPER: Execute SQL Commands Locally
 // ----------------------------------------------------------------------
 
+function tgnp_confirm_pending_transaction($transaction_id) {
+    global $conn, $db_prefix;
+    if (!($conn instanceof mysqli) && function_exists('connectDatabase')) {
+        $conn = connectDatabase();
+    }
+    if (!($conn instanceof mysqli)) {
+        return false;
+    }
+    $stmt = $conn->prepare("UPDATE `{$db_prefix}transaction` SET `transaction_status` = 'completed' WHERE `pp_id` = ? AND `transaction_status` = 'pending' LIMIT 1");
+    if (!$stmt) {
+        return false;
+    }
+    $stmt->bind_param('s', $transaction_id);
+    $ok = $stmt->execute() && $stmt->affected_rows === 1;
+    $stmt->close();
+    return $ok;
+}
+
 function tgnp_execute_local_command($command) {
     global $conn, $db_host, $db_user, $db_pass, $db_name, $db_prefix;
 
-    if (!isset($conn)) {
-        $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
-        if ($conn->connect_error) { return "Database Error"; }
+    if (!($conn instanceof mysqli)) {
+        if (function_exists('connectDatabase')) {
+            $conn = connectDatabase();
+        } else {
+            $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
+        }
+        if (!$conn || $conn->connect_error) { return "Database Error"; }
     }
 
     $reply = "";
@@ -424,15 +464,15 @@ function tgnp_execute_local_command($command) {
     try {
         switch ($command) {
             case '/last_transaction':
-                $sql = "SELECT * FROM {$db_prefix}transaction ORDER BY id DESC LIMIT 1";
+                $sql = "SELECT `transaction_amount`, `transaction_currency`, `c_name`, `transaction_status`, `created_at` FROM `{$db_prefix}transaction` ORDER BY id DESC LIMIT 1";
                 $result = $conn->query($sql);
                 if ($result && $result->num_rows > 0) {
                     $row = $result->fetch_assoc();
                     $reply = "*Last Transaction:*\n" .
-                             "💰 `{$row['transaction_amount']} {$row['transaction_currency']}`\n" .
-                             "👤 `{$row['c_name']}`\n" .
-                             "📊 `{$row['transaction_status']}`\n" .
-                             "🗓️ `{$row['created_at']}`";
+                             "💰 `" . tgnp_escape_markdown($row['transaction_amount'] . ' ' . $row['transaction_currency']) . "`\n" .
+                             "👤 `" . tgnp_escape_markdown($row['c_name']) . "`\n" .
+                             "📊 `" . tgnp_escape_markdown($row['transaction_status']) . "`\n" .
+                             "🗓️ `" . tgnp_escape_markdown($row['created_at']) . "`";
                 } else { $reply = "No transactions found."; }
                 break;
 
@@ -481,8 +521,9 @@ function tgnp_execute_local_command($command) {
             default:
                 $reply = "Invalid command.";
         }
-    } catch (Exception $e) {
-        $reply = "Error: " . $e->getMessage();
+    } catch (Throwable $e) {
+        error_log("TGNP command error: " . $e->getMessage());
+        $reply = "Error processing command.";
     }
     
     return $reply;

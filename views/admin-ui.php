@@ -9,8 +9,9 @@
     // --- Data Setup ---
     $operation_mode = $settings['operation_mode'] ?? 'standalone'; // standalone, hub, node
     $site_name = $settings['site_name'] ?? 'My Store';
-    $site_identifier = $settings['site_identifier'] ?? 'store_' . rand(100,999);
-    $api_secret = $settings['api_secret'] ?? bin2hex(random_bytes(16));
+    $site_identifier = $settings['site_identifier'] ?? 'store_' . random_int(100, 999);
+    $has_api_secret = !empty($settings['api_secret']);
+    $api_secret = $has_api_secret ? (string)$settings['api_secret'] : '';
     
     $bot_token = $settings['bot_token'] ?? '';
     $bot_username = $settings['bot_username'] ?? '';
@@ -65,7 +66,7 @@
 </style>
 
 <div class="page-header">
-  <h1 class="page-header-title">Telegram Bot Notification Pro <span class="badge bg-secondary fs-6 align-middle ms-2"><?php echo ucfirst($operation_mode); ?> Mode</span></h1>
+  <h1 class="page-header-title">Telegram Bot Notification Pro <span class="badge bg-secondary fs-6 align-middle ms-2"><?php echo htmlspecialchars(ucfirst((string)$operation_mode), ENT_QUOTES, 'UTF-8'); ?> Mode</span></h1>
 </div>
 
 <div class="row">
@@ -104,7 +105,7 @@
                     <div class="mb-3" id="api_secret_container">
                         <label class="form-label">API Secret Key</label>
                         <div class="input-group">
-                            <input type="text" class="form-control font-monospace" name="api_secret" id="api_secret" value="<?php echo htmlspecialchars($api_secret); ?>" required>
+                            <input type="password" class="form-control font-monospace" name="api_secret" id="api_secret" value="" autocomplete="new-password" placeholder="<?php echo $has_api_secret ? 'Configured (leave blank to keep)' : 'Generate or enter 32+ char secret'; ?>">
                             <button class="btn btn-outline-secondary" type="button" onclick="generateSecret()">Generate New</button>
                         </div>
                         <div class="form-text text-hub-only">⚠️ Copy this key to your Client Nodes.</div>
@@ -135,7 +136,7 @@
                     
                     <div class="mb-3">
                         <label for="bot_token" class="form-label">Telegram Bot Token</label>
-                        <input type="text" class="form-control" id="bot_token" name="bot_token" placeholder="Enter Bot Token" required>
+                        <input type="password" class="form-control" id="bot_token" name="bot_token" placeholder="Enter Bot Token" autocomplete="new-password" required>
                     </div>
                     <button type="submit" class="btn btn-primary" id="btnConnectBot">Connect Bot</button>
                 </form>
@@ -204,7 +205,7 @@
                     
                     <div class="mb-3">
                         <label class="form-label">Hub API Secret</label>
-                        <input type="text" class="form-control" name="api_secret" id="node_api_secret" value="<?php echo htmlspecialchars($api_secret); ?>" required>
+                        <input type="password" class="form-control" name="api_secret" id="node_api_secret" value="" autocomplete="new-password" placeholder="<?php echo $has_api_secret ? 'Configured (leave blank to keep)' : 'Paste Hub API Secret'; ?>">
                     </div>
 
                     <div class="d-flex gap-2">
@@ -225,7 +226,7 @@
             <input type="hidden" name="operation_mode" value="<?php echo $operation_mode; ?>">
             <input type="hidden" name="site_name" value="<?php echo htmlspecialchars($site_name); ?>">
             <input type="hidden" name="site_identifier" value="<?php echo htmlspecialchars($site_identifier); ?>">
-            <input type="hidden" name="api_secret" value="<?php echo htmlspecialchars($api_secret); ?>">
+            <input type="hidden" name="api_secret" value="">
             <input type="hidden" name="hub_url" value="<?php echo htmlspecialchars($hub_url); ?>">
             <input type="hidden" name="hub_connected_status" value="<?php echo htmlspecialchars($hub_connected_status); ?>">
 
@@ -320,10 +321,10 @@
                     <div class="card-body">
                         <p class="developer-name" style="margin-bottom: 5px; font-size: 16px;"><strong>Refat Rahman</strong></p>
                         <div class="developer-links">
-                            <a href="https://www.facebook.com/rjrefat" target="_blank" style="margin-right: 10px; text-decoration: none;">
+                            <a href="https://www.facebook.com/rjrefat" target="_blank" rel="noopener noreferrer" style="margin-right: 10px; text-decoration: none;">
                                 <i class="fab fa-facebook-square" style="font-size: 24px;"></i> Facebook
                             </a>
-                            <a href="https://github.com/refatbd/" target="_blank" style="text-decoration: none;">
+                            <a href="https://github.com/refatbd/" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
                                 <i class="fab fa-github-square" style="font-size: 24px;"></i> Github
                             </a>
                         </div>
@@ -373,10 +374,12 @@ $(document).ready(function() {
     $('#operation_mode_select').on('change', updateUIForMode);
     updateUIForMode();
 
-    // AJAX Helper
+    // AJAX Helper (XSS-safe)
     function showResponse(message, isSuccess) {
         const cls = isSuccess ? 'alert-success' : 'alert-danger';
-        $('#ajaxResponse').html(`<div class="alert ${cls} alert-dismissible fade show">${message}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>`);
+        const wrap = $('<div>').addClass(`alert ${cls} alert-dismissible fade show`).text(String(message || ''));
+        wrap.append($('<button>').attr({ type: 'button', class: 'btn-close', 'data-bs-dismiss': 'alert' }));
+        $('#ajaxResponse').empty().append(wrap);
         window.scrollTo(0,0);
     }
 
@@ -417,7 +420,7 @@ $(document).ready(function() {
     // Node Removal
     $('.remove-node-btn').on('click', function() {
         if(confirm('Remove this node?')) {
-            let data = $('#mainSettingsForm').serialize() + '&remove_node=' + $(this).data('id');
+            let data = $('#mainSettingsForm').serialize() + '&remove_node=' + encodeURIComponent(String($(this).data('id') || ''));
             ajaxRequest(data, $(this), () => location.reload());
         }
     });
@@ -428,10 +431,11 @@ $(document).ready(function() {
     }
 
     // Helper to build update card (XSS-safe)
-    function createUpdateCard(sourceName, update) {
+    function createUpdateCard(sourceName, sourceKey, update) {
         if (!update || !update.new_version) return '';
         
         let safeSource = escapeHTML(sourceName);
+        let safeSourceKey = escapeHTML(sourceKey);
         let safeVersion = escapeHTML(update.new_version);
         let safeUrl = escapeHTML(update.download_url || '');
         let changelog = update.changelog || "<p>No changelog provided.</p>";
@@ -446,7 +450,7 @@ $(document).ready(function() {
                     <strong>Changelog:</strong>
                     <div class="changelog mb-3">${changelog}</div>
                     ${safeUrl ? `<button class="btn btn-success install-update-btn" 
-                            data-url="${safeUrl}" 
+                            data-source-key="${safeSourceKey}"
                             data-source="${safeSource}">
                         <i class="fas fa-download"></i> Install Now
                     </button>` : '<span class="text-danger small">Update URL rejected by security allowlist.</span>'}
@@ -476,10 +480,10 @@ $(document).ready(function() {
                         html = `<div class="alert alert-success mt-3">${escapeHTML(response.message)}</div>`;
                     } else {
                         if (response.github.update_available) {
-                            html += createUpdateCard('GitHub', response.github.data);
+                            html += createUpdateCard('GitHub', 'github', response.github.data);
                         }
                         if (response.refat.update_available) {
-                            html += createUpdateCard("Refat's Server", response.refat.data);
+                            html += createUpdateCard("Refat's Server", 'refat', response.refat.data);
                         }
                     }
                 } else {
@@ -499,7 +503,7 @@ $(document).ready(function() {
     // Install Update
     $(document).on('click', '.install-update-btn', function() {
         const button = $(this);
-        const downloadUrl = button.data('url');
+        const sourceKey = button.data('source-key');
         const sourceName = button.data('source');
         const statusContainer = button.siblings('.install-status');
 
@@ -516,7 +520,7 @@ $(document).ready(function() {
             type: 'POST',
             data: {
                 'telegram-bot-notification-pro-action': 'install_update',
-                'download_url': downloadUrl
+                'source': sourceKey
             },
             dataType: 'json',
             beforeSend: function() {

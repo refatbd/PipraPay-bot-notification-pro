@@ -4,7 +4,7 @@ Donate link: https://refat.ovh/donate
 Tags: notification, bot notification, admin notification, telegram, multi-site, hub, node
 Requires at least: 1.0.0
 Tested up to: 1.0.0
-Stable tag: 2.2.2
+Stable tag: 2.2.3
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -68,6 +68,9 @@ You can use the following commands in your Telegram chat. If multiple sites are 
 * `/help` - Show all the available commands.
 
 == Changelog ==
+
+= 2.2.3 =
+* **Security:** Hardened fail-closed `X-Telegram-Bot-Api-Secret-Token` webhook verification in `ipn.php`, masked saved secrets (`type="password"`) in admin UI, enforced CSRF + 2FA on admin actions/updater, tightened ZipSlip & TLS verification, and escaped XSS outputs.
 
 = 2.2.2 =
 * **Security:** Enforced strict admin session authentication (`$global_user_login === true`), `POST`-only method checks, and same-origin CSRF validation on all admin AJAX actions (closes unauthenticated `install_update`, bot token, and node registration vectors).
